@@ -14,7 +14,37 @@ so a consumer resolving `@0.6` gets 0.6.0 and none of the fixes after it.
 
 ## [0.8.0] — unreleased
 
+### Added
+
+- **Findings outside the change are set apart.** In a diff review, a finding
+  more than `--context` lines from every changed line is listed under
+  *Outside the change*, emitted to SARIF as a `note`, and not counted toward
+  the verdict. `--outside-change drop|keep` removes them or reports them
+  normally.
+
+- **`context-window` and `--context-policy`.** Declare the window of the model
+  `exec` runs (one number, or a per-lens map like `exec`) and each lens's
+  estimated need is checked against it before dispatch. A lens that cannot hold
+  its prompt and files is caveated (its findings set apart, the verdict
+  qualified), skipped without being dispatched, or fails the run. The estimate is
+  printed on every run, window or not.
+
 ### Fixed
+
+- **A diff review told the model untouched lines had changed.** The changed
+  ranges were widened by `--context` (20 lines) *before* being printed as
+  "changed lines", so a one-line edit at line 50 reached every lens as
+  `changed lines: 30-70`. Lenses reviewed those forty untouched lines as part of
+  the change and reported on them. The prompt now lists the lines that changed;
+  `--context` instead sets how far from them a finding may sit and still count.
+
+  No smoke test ran `--diff` before this, which is how it went unseen.
+
+- **Verification never worked with a per-lens `exec` map.** The verify pass
+  spawned `options.exec` directly, which is an object when `exec` is a map, so
+  every verifier failed to start and every `BLOCK` was kept unverified — each
+  with a "verifier failed" line, but with the run otherwise reading as verified.
+  A verifier now runs under the command of the lens whose finding it checks.
 
 - **`.example` files were reviewed by no lens.** The code lenses route by
   extension, so `configs/local.js.example`, `settings.py.example` and every

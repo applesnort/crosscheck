@@ -19,7 +19,7 @@ or your own wrapper. crosscheck owns prompt construction, routing, fan-out, dedu
 and output; you own the model. `--dry-run` prints the roster and prompts without
 spawning anything.
 
-No dependencies, no install step, 267 tests.
+No dependencies, no install step, 306 tests.
 
 ## Getting set up
 
@@ -91,8 +91,9 @@ misspelled `exec` that quietly does nothing is worse than a crash.
 
 Accepted keys: `exec`, `lenses`, `concurrency`, `only`, `skip`, `mixed`, `out`,
 `sarif`, `baseline`, `overlap`, `preflight`, `context`, `verify`, `since`,
-`max-dispatches`, `no-cache`, `cache-dir`, `comment-file`. `exec` accepts a string
-or a per-lens map. Keys beginning `//` are treated as comments.
+`max-dispatches`, `no-cache`, `cache-dir`, `comment-file`, `outside-change`,
+`context-window`, `context-policy`. `exec` and `context-window` accept a single
+value or a per-lens map. Keys beginning `//` are treated as comments.
 
 > **v0.x — the API is unstable.** The CLI commands and the `lib/` exports may
 > change shape before 1.0. Pin an exact version if you depend on it.
@@ -118,12 +119,30 @@ Each lens is told which lines moved:
 - src/a.js  (changed lines: 5-27, 61-84)
 ```
 
-Ranges are widened by `--context` lines (20 by default) so a lens sees the code
-around a change, and the prompt is explicit that changed lines are the *priority*
-rather than the boundary — a defect elsewhere that the change causes or depends on
-is still worth reporting, while a pre-existing one it never touches is not what the
-review is for. An empty diff exits cleanly rather than falling back to reviewing
-everything.
+The ranges are the lines that actually changed. The prompt is explicit that they
+are the *priority* rather than the boundary — a defect elsewhere that the change
+causes or depends on is still worth reporting, while a pre-existing one it never
+touches is not what the review is for. An empty diff exits cleanly rather than
+falling back to reviewing everything.
+
+### Findings outside the change
+
+A model told to concentrate on the change does not always do so. A finding on a
+line the diff never touched costs a reviewer as much attention as one on the
+edited line, and a run that reports a handful of them reads as noise.
+
+So every finding is checked against the diff. A finding more than `--context` lines (20
+by default) from every changed line is **set apart**: listed under its own
+heading, emitted to SARIF as a `note` whatever its severity, and never counted
+toward the verdict.
+
+```
+## Outside the change (1) — not counted
+- [FIX; check] src/a.js:112 — ...
+```
+
+`--outside-change drop` removes them and prints the count instead; `keep` reports
+them like any other finding.
 
 ## Verification is on by default
 
@@ -146,6 +165,41 @@ every severity; `--no-verify` skips it, at that cost.
 
 A verifier that fails to run is **not** treated as agreement — the finding stands
 and the failure is reported.
+
+## Models too small for the change
+
+crosscheck tells each lens to read every file in its scope completely. When the
+prompt and those files exceed what the model can hold, the lens reviews a
+truncated or half-read view and reports on it with full confidence — output that
+looks exactly like a careful review.
+
+crosscheck cannot see which model `exec` runs, so you declare its window, in
+tokens. Use the window you trust the model to *use*, which for many models is
+well under the advertised one:
+
+```json
+{
+  "exec": { "default": "claude -p", "ux": "llm -m some-small-model" },
+  "context-window": { "default": 200000, "ux": 32000 }
+}
+```
+
+Every run prints each lens's estimated need (prompt + files + room to answer; a
+character-based estimate, not a tokenizer), and checks it against the window when
+one is set:
+
+```
+  context (est. tokens): check ~41k ok, ux ~44k > ~32k window
+```
+
+What happens to a lens that does not fit is `--context-policy`:
+
+- `caveat` (default) — it runs; findings reported **only** by overflowing lenses
+  are set apart under *Low context* and not counted, and the verdict says the
+  review was not full. Agreement from a lens that fit keeps a finding counted.
+- `skip` — it is not dispatched, so it costs nothing. The gap is named, along
+  with any file only that lens would have read.
+- `fail` — the run aborts before any model is called.
 
 ## Your own gate, before anything is dispatched
 
@@ -339,6 +393,7 @@ lib/
   target.mjs            diff parsing, changed line ranges
   cache.mjs             content-addressed result cache
   comment.mjs           pull-request summary comment
+  scope.mjs             outside-the-change and context-window checks
 bin/crosscheck.mjs      CLI: init | run | lenses | report | sarif |
                              baseline | overlap | calibrate
 fixtures/calibration/   planted defects, ground truth, and the calibration record
@@ -383,7 +438,7 @@ band.** A parallel fan-out that renders inline floods the session you are workin
 in and has to be killed to recover it.
 
 ```bash
-npm test   # 183 tests, no dependencies
+npm test   # 306 tests, no dependencies
 ```
 
 ## Adding your own lenses

@@ -36,6 +36,13 @@
 //                            money (--exec is any command), so dispatches are
 //                            the only unit it can honestly cap.
 //          --comment-file <f>  write a pull-request summary comment
+//          --outside-change label|drop|keep  findings on lines a diff review
+//                            did not change: set apart (default), removed
+//                            with a count, or reported normally
+//          --context-window N  the model's usable window in tokens. A lens
+//                            whose prompt and files need more is handled by
+//                            --context-policy caveat|skip|fail (default
+//                            caveat: its findings are set apart, not counted)
 //          --no-cache        do not read or write .crosscheck/cache
 //          --cache-dir <dir> relocate the cache
 //          --config <file>   config file (default: nearest .crosscheckrc.json,
@@ -74,7 +81,10 @@ import {
 import { cacheKey, createCache } from '../lib/cache.mjs';
 import { buildComment } from '../lib/comment.mjs';
 import { toSarifJson } from '../lib/sarif.mjs';
-import { diffCommand, targetFromDiff, withContext } from '../lib/target.mjs';
+import {
+  CONTEXT_POLICIES, OUTSIDE_CHANGE_POLICIES, checkFit, partitionFindings
+} from '../lib/scope.mjs';
+import { diffCommand, targetFromDiff } from '../lib/target.mjs';
 
 function fail(message) {
   process.stderr.write(`crosscheck: ${message}\n`);
@@ -367,7 +377,22 @@ function buildMerged(options) {
   };
 }
 
-function report({ merged, suppressed, stale, refuted = [] }) {
+// Findings the run reports but does not stand behind, each under a heading that
+// says why. They are listed after the main findings and never reach the
+// verdict: a panel that blocks a merge over a line the change never touched,
+// or over a file its model could not hold, is the panel that stops being read.
+function setApartSection(out, title, why, findings) {
+  if (!findings.length) {
+    return;
+  }
+  out.push('', `## ${title} (${findings.length}) — not counted`, why);
+  for (const f of findings) {
+    out.push(`- [${f.severity}; ${f.lenses.join(', ')}] ${f.file}:${f.line} — ` +
+      f.issue + (f.fix ? ` — ${f.fix}` : ''));
+  }
+}
+
+function report({ merged, suppressed, stale, refuted = [], setApart = null }) {
   const counts = countsBySeverity(merged.findings);
   const out = [];
   out.push('# Crosscheck report');
@@ -409,10 +434,33 @@ function report({ merged, suppressed, stale, refuted = [] }) {
         (f.fix ? ` — ${f.fix}` : ''));
     }
   }
+  if (setApart) {
+    for (const o of setApart.overflow) {
+      out.push('', `**${o.lens} needed ~${o.needed} tokens; its context window ` +
+        `is ${o.window}.** ` + (o.policy === 'skip'
+        ? 'It was not run, and its coverage is missing from this report.'
+        : 'Its findings are listed under Low context.'));
+    }
+    setApartSection(out, 'Outside the change',
+      'On lines this diff did not change. Usually a pre-existing issue, or a ' +
+      'finding anchored on the wrong line.', setApart.outsideChange);
+    setApartSection(out, 'Low context',
+      'From a lens whose prompt and files exceeded its model\'s context ' +
+      'window. It may have reviewed a truncated view.', setApart.lowContext);
+    if (setApart.droppedOutside) {
+      out.push('', `Outside the change, removed: ${setApart.droppedOutside}.`);
+    }
+  }
   out.push('', '## Panel verdict',
     `${panelVerdict(counts)} — ${counts.BLOCK} block, ${counts.FIX} fix, ` +
     `${counts.CONSIDER} consider; ` +
-    `${merged.findings.filter(f => f.consensus).length} consensus.`);
+    `${merged.findings.filter(f => f.consensus).length} consensus.` +
+    // "Ship" from a panel whose lenses could not hold their input is a claim
+    // about a review that did not happen.
+    ((setApart?.overflow ?? []).length
+      ? ` Not a full review: ${setApart.overflow.map(o => o.lens).join(', ')} ` +
+        'exceeded the context window.'
+      : ''));
   return out.join('\n') + '\n';
 }
 
@@ -460,8 +508,10 @@ const INIT_CONFIG = `{
   "// exec": "any command that takes a lens prompt on stdin and returns findings",
   "exec": "claude -p",
   "concurrency": 2,
-  "// context": "lines of surrounding code given to a lens around each change",
-  "context": 20
+  "// context": "how far from a changed line a finding may sit and still count",
+  "context": 20,
+  "// context-window": "tokens your model can really use; lenses that need more are caveated",
+  "context-window": 200000
 }
 `;
 
@@ -637,11 +687,12 @@ async function runCommand(cliOptions, positional) {
       return;
     }
     files = target.files;
-    // Widen to give a lens the surrounding code. A defect introduced by a change
-    // is often only visible against the lines the change did not touch.
-    const context = Number(options.context ?? 20);
-    rangesByFile = Object.fromEntries(Object.entries(target.rangesByFile)
-      .map(([file, ranges]) => [file, withContext(ranges, context)]));
+    // The lines that actually changed. `context` used to widen these before
+    // they were printed as "changed lines", so a one-line edit reached the
+    // model as a forty-one-line one and it reviewed all of it. The band is now
+    // stated separately, and used afterwards to tell findings about the change
+    // from findings about the file.
+    rangesByFile = target.rangesByFile;
   } else {
     files = collectFiles(positional);
   }
@@ -658,7 +709,9 @@ async function runCommand(cliOptions, positional) {
   }
   // mergeConfig has already normalised these to arrays from either source.
   const overrides = { only: options.only, skip: options.skip };
-  const { roster, skipped, unmatched } = planRun(lenses, files, overrides);
+  const planned = planRun(lenses, files, overrides);
+  const { skipped, unmatched } = planned;
+  let roster = planned.roster;
 
   process.stderr.write(
     `crosscheck: ${files.length} file(s), ${lenses.length} lens(es) from ` +
@@ -677,10 +730,67 @@ async function runCommand(cliOptions, positional) {
     fail('no lens matched the target; nothing to run');
   }
 
+  const contextLines = Number(options.context ?? 20);
   const promptOptions = {
     mixedCorpus: Boolean(options.mixed),
-    rangesByFile
+    rangesByFile,
+    contextLines: rangesByFile ? contextLines : null
   };
+
+  // Whether each lens's input fits the model that will run it. Checked before
+  // dispatch so a lens that cannot hold its input costs nothing under `skip`.
+  const outsidePolicy = options['outside-change'] ?? 'label';
+  const contextPolicy = options['context-policy'] ?? 'caveat';
+  if (!OUTSIDE_CHANGE_POLICIES.includes(outsidePolicy)) {
+    fail(`--outside-change must be one of ${OUTSIDE_CHANGE_POLICIES.join(', ')}`);
+  }
+  if (!CONTEXT_POLICIES.includes(contextPolicy)) {
+    fail(`--context-policy must be one of ${CONTEXT_POLICIES.join(', ')}`);
+  }
+  let contextWindow = options['context-window'] ?? null;
+  if (typeof contextWindow === 'string') {
+    contextWindow = Number(contextWindow);
+    if (!Number.isInteger(contextWindow) || contextWindow < 1) {
+      fail('--context-window must be a positive integer (tokens)');
+    }
+  }
+  const fileChars = Object.fromEntries(files.map(f =>
+    [f, existsSync(f) ? statSync(f).size : 0]));
+  const fit = checkFit(promptsFor(roster, promptOptions),
+    { fileChars, contextWindow });
+  const kTokens = n => `~${Math.round(n / 1000)}k`;
+  process.stderr.write('  context (est. tokens): ' + fit.map(f =>
+    `${f.lens} ${kTokens(f.needed)}` +
+    (f.window == null ? '' : f.fits ? ' ok' : ` > ${kTokens(f.window)} window`))
+    .join(', ') +
+    (contextWindow == null
+      ? ' — set context-window to check these against your model'
+      : '') + '\n');
+  const overflow = fit.filter(f => f.fits === false)
+    .map(f => ({ ...f, policy: contextPolicy }));
+  if (overflow.length && contextPolicy === 'fail') {
+    fail(`${overflow.map(o => o.lens).join(', ')} would not fit the context ` +
+      'window; nothing was dispatched');
+  }
+  if (overflow.length && contextPolicy === 'skip') {
+    const tooBig = new Set(overflow.map(o => o.lens));
+    roster = roster.filter(l => !tooBig.has(l.name));
+    const covered = new Set(roster.flatMap(l => l.files));
+    const holes = files.filter(f => !covered.has(f) && !unmatched.includes(f));
+    for (const o of overflow) {
+      process.stderr.write(`  NOT RUN: ${o.lens} needs ${kTokens(o.needed)} ` +
+        `tokens, context-window is ${kTokens(o.window)}\n`);
+    }
+    if (holes.length) {
+      process.stderr.write(`  UNREVIEWED: ${holes.length} more file(s) only ` +
+        `those lenses covered — ${holes.slice(0, 5).join(', ')}\n`);
+    }
+    if (roster.length === 0) {
+      fail('no lens fits the context window; nothing to run');
+    }
+  }
+  const lowContextLenses = contextPolicy === 'caveat'
+    ? overflow.map(o => o.lens) : [];
 
   if (options['dry-run']) {
     for (const job of promptsFor(roster, promptOptions)) {
@@ -694,7 +804,10 @@ async function runCommand(cliOptions, positional) {
   // rather than sharing one executor.
   const byLens = new Map(roster.map(l => [l.name, l]));
   const dispatch = async ({ prompt, lens, files }) => {
-    const commandLine = resolveExec(byLens.get(lens), options.exec);
+    // A verifier runs as `verify:<lens>`, under the command of the lens whose
+    // finding it checks.
+    const commandLine = resolveExec(
+      byLens.get(lens.replace(/^verify:/, '')), options.exec);
     if (!commandLine) {
       throw new Error(
         `no exec for lens "${lens}" — set exec, or an exec map entry for it`);
@@ -757,6 +870,29 @@ async function runCommand(cliOptions, positional) {
   const overlap = loadJson(options.overlap) ?? undefined;
   let merged = mergeFindings(reports, { overlap });
 
+  // Set apart what the run cannot stand behind before verifying, so no
+  // verifier is paid to check a finding that will not be counted.
+  const parts = partitionFindings(merged.findings, {
+    rangesByFile: outsidePolicy === 'keep' ? null : rangesByFile,
+    slack: contextLines,
+    lowContextLenses
+  });
+  merged = { ...merged, findings: parts.findings };
+  const setApart = {
+    outsideChange: outsidePolicy === 'label' ? parts.outsideChange : [],
+    droppedOutside: outsidePolicy === 'drop' ? parts.outsideChange.length : 0,
+    lowContext: parts.lowContext,
+    overflow
+  };
+  if (parts.outsideChange.length) {
+    process.stderr.write(`crosscheck: ${parts.outsideChange.length} finding(s) ` +
+      `outside the change ${outsidePolicy === 'drop' ? 'removed' : 'set apart'}\n`);
+  }
+  if (parts.lowContext.length) {
+    process.stderr.write(`crosscheck: ${parts.lowContext.length} finding(s) ` +
+      'from lenses over their context window set apart\n');
+  }
+
   // Verification is on by default for BLOCK findings: false positives cost more
   // than misses, because a panel that cries wolf stops being read at all.
   let refuted = [];
@@ -769,7 +905,10 @@ async function runCommand(cliOptions, positional) {
         `crosscheck: verifying ${candidates.length} finding(s)\n`);
       const { verdicts, failures: verifyFailures } = await verifyFindings({
         findings: candidates,
-        exec: execCommand(options.exec),
+        // Through the lens's own exec, not options.exec: when exec is a
+        // per-lens map, options.exec is an object, and every verifier failed
+        // to spawn and left its finding standing unverified.
+        exec: dispatch,
         concurrency: Number(options.concurrency ?? 4),
         onVerdict: (f, v) => process.stderr.write(
           `  ${v.refuted ? '✗ refuted' : '✓ confirmed'} ${f.file}:${f.line}\n`)
@@ -799,7 +938,7 @@ async function runCommand(cliOptions, positional) {
     merged = { ...merged, findings: filtered.findings };
   }
 
-  process.stdout.write(report({ merged, suppressed, stale, refuted }));
+  process.stdout.write(report({ merged, suppressed, stale, refuted, setApart }));
 
   if (options['comment-file']) {
     writeFileSync(options['comment-file'], buildComment({
@@ -808,6 +947,7 @@ async function runCommand(cliOptions, positional) {
       suppressed,
       dropped,
       skipped,
+      setApart,
       target: diffMode
         ? `${files.length} changed file(s)`
         : `${files.length} file(s)`,
@@ -819,7 +959,8 @@ async function runCommand(cliOptions, positional) {
   if (options.sarif) {
     writeFileSync(options.sarif, toSarifJson(merged, {
       lensMeta: Object.fromEntries(lenses.map(l => [l.name, l])),
-      refuted
+      refuted,
+      setApart
     }));
     process.stderr.write(`crosscheck: wrote ${options.sarif}\n`);
   }
