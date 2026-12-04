@@ -336,3 +336,118 @@ test('report reads a run piped on stdin, not only --in', () => {
   assert.match(result.stdout, /## BLOCK \(1\)/);
   assert.match(result.stdout, /CONSENSUS/, 'both lenses merge to one finding');
 });
+
+// --- diff reviews ---
+//
+// No smoke test ran --diff until these, which is how a one-line edit reached
+// every lens as "changed lines: 30-70" without anyone seeing it.
+
+// A repo with a 100-line file, committed, then line 50 edited and left
+// uncommitted, so `run --diff` reviews exactly one changed line.
+function diffFixture() {
+  const dir = mkdtempSync(join(tmpdir(), 'crosscheck-diff-'));
+  const git = (...args) => execFileSync('git', args, { cwd: dir, stdio: 'pipe' });
+  const lines = Array.from({ length: 100 }, (_, i) => `const v${i + 1} = ${i + 1};`);
+  writeFileSync(join(dir, 'a.js'), lines.join('\n') + '\n');
+  git('init', '-q');
+  git('add', '.');
+  git('-c', 'user.email=t@t', '-c', 'user.name=t', '-c', 'commit.gpgsign=false',
+    'commit', '-qm', 'init');
+  lines[49] = 'const v50 = 51;';
+  writeFileSync(join(dir, 'a.js'), lines.join('\n') + '\n');
+  return dir;
+}
+
+// One finding on the changed line, one fifty lines from it.
+const DIFF_STUB = `
+let prompt = '';
+process.stdin.setEncoding('utf8');
+for await (const chunk of process.stdin) {
+  prompt += chunk;
+}
+if (prompt.includes('REFUTE it')) {
+  process.stdout.write('CONFIRMED — reachable\\n');
+  process.exit(0);
+}
+process.stdout.write('a.js:50 — BLOCK — v50 is off by one — use 50\\n');
+process.stdout.write('a.js:100 — FIX — v100 naming is unclear — rename it\\n');
+`;
+
+function runIn(dir, args) {
+  const result = spawnSync(process.execPath, [CLI, ...args],
+    { cwd: dir, encoding: 'utf8' });
+  return { ...result, all: result.stdout + result.stderr };
+}
+
+test('a diff review tells the lens the lines that changed, not the band', () => {
+  const dir = diffFixture();
+  const { stdout } = runIn(dir, ['run', '--diff', '--only', 'check', '--dry-run']);
+  assert.match(stdout, /- a\.js {2}\(changed lines: 50\)/);
+  assert.doesNotMatch(stdout, /changed lines: 30-70/);
+});
+
+test('a finding outside the change is set apart and not counted', () => {
+  const dir = diffFixture();
+  const stub = stubExec(dir, DIFF_STUB);
+  const { stdout } = runIn(dir,
+    ['run', '--diff', '--only', 'check', '--exec', stub, '--no-cache']);
+  assert.match(stdout, /## FIX \(0\)/, 'line 100 is not part of this change');
+  assert.match(stdout, /## Outside the change \(1\) — not counted/);
+  assert.match(stdout, /a\.js:100/, 'set apart, not silently dropped');
+});
+
+test('--outside-change drop removes it and says how many', () => {
+  const dir = diffFixture();
+  const stub = stubExec(dir, DIFF_STUB);
+  const { stdout } = runIn(dir, ['run', '--diff', '--only', 'check',
+    '--exec', stub, '--no-cache', '--outside-change', 'drop']);
+  assert.doesNotMatch(stdout, /a\.js:100/);
+  assert.match(stdout, /Outside the change, removed: 1/);
+});
+
+test('a lens over its context window is caveated and the verdict says so', () => {
+  const dir = diffFixture();
+  const stub = stubExec(dir, DIFF_STUB);
+  const { stdout, stderr } = runIn(dir, ['run', '--diff', '--only', 'check',
+    '--exec', stub, '--no-cache', '--context-window', '1000']);
+  assert.match(stderr, /context \(est\. tokens\): check ~\d+k > ~1k window/);
+  assert.match(stdout, /## BLOCK \(0\)/,
+    'a finding from a lens that could not hold its input is not counted');
+  assert.match(stdout, /## Low context \(1\)/);
+  assert.match(stdout, /Not a full review: check exceeded the context window/);
+});
+
+test('--context-policy skip does not dispatch a lens that cannot fit', () => {
+  const dir = diffFixture();
+  // Fails if dispatched at all.
+  const stub = stubExec(dir, 'process.exit(9);');
+  const result = runIn(dir, ['run', '--diff', '--only', 'check', '--exec', stub,
+    '--no-cache', '--context-window', '1000', '--context-policy', 'skip']);
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /NOT RUN: check/);
+  assert.match(result.stderr, /no lens fits the context window/);
+});
+
+test('--context-policy fail stops before any model is called', () => {
+  const dir = diffFixture();
+  const stub = stubExec(dir, 'process.exit(9);');
+  const result = runIn(dir, ['run', '--diff', '--only', 'check', '--exec', stub,
+    '--context-window', '1000', '--context-policy', 'fail']);
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /would not fit the context window; nothing was dispatched/);
+});
+
+test('verification works when exec is a per-lens map', () => {
+  // options.exec is an object here. Verification used to hand it straight to
+  // spawn, every verifier failed, and every BLOCK stood unverified.
+  const dir = diffFixture();
+  const stub = stubExec(dir, REFUTING_STUB.replace(
+    /const file = [\s\S]*$/,
+    "process.stdout.write('a.js:50 — BLOCK — v50 is off by one — use 50\\\\n');\n"));
+  writeFileSync(join(dir, '.crosscheckrc.json'),
+    JSON.stringify({ exec: { default: stub } }));
+  const { stdout, stderr } = runIn(dir,
+    ['run', '--diff', '--only', 'check', '--no-cache']);
+  assert.doesNotMatch(stderr, /verifier failed/);
+  assert.match(stdout, /Refuted in verification: 1/);
+});

@@ -24,7 +24,8 @@
     "./config": "./lib/config.mjs",
     "./target": "./lib/target.mjs",
     "./cache": "./lib/cache.mjs",
-    "./comment": "./lib/comment.mjs"
+    "./comment": "./lib/comment.mjs",
+    "./scope": "./lib/scope.mjs"
   },
   "files": [
     "bin/",
